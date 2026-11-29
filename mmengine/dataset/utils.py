@@ -5,11 +5,13 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 import torch
+from torch.utils.data import get_worker_info
 from torch.utils.data._utils.collate import \
     default_collate as torch_default_collate
 
 from mmengine.registry import FUNCTIONS
 from mmengine.structures import BaseDataElement
+from .packing import PackedBatch
 
 # FUNCTIONS is new in MMEngine v0.7.0. Reserve the `COLLATE_FUNCTIONS` to keep
 # the compatibility.
@@ -60,14 +62,29 @@ def pseudo_collate(data_batch: Sequence) -> Any:
     Returns:
         Any: Transversed Data in the same format as the data_itement of
         ``data_batch``.
+
+    Note:
+        Inside a data loader worker process a ``dict`` batch is returned as
+        a :class:`~mmengine.dataset.packing.PackedBatch`, which sends its
+        tensors to the main process as one shared-memory buffer per dtype
+        instead of one per tensor. The main process receives a plain
+        ``dict``, the same as without the worker.
     """  # noqa: E501
+    batch = _pseudo_collate(data_batch)
+    if type(batch) is dict and get_worker_info() is not None:
+        batch = PackedBatch(batch)
+    return batch
+
+
+def _pseudo_collate(data_batch: Sequence) -> Any:
+    """The recursion of :func:`pseudo_collate`."""
     data_item = data_batch[0]
     data_item_type = type(data_item)
     if isinstance(data_item, (str, bytes)):
         return data_batch
     elif isinstance(data_item, tuple) and hasattr(data_item, '_fields'):
         # named tuple
-        return data_item_type(*(pseudo_collate(samples)
+        return data_item_type(*(_pseudo_collate(samples)
                                 for samples in zip(*data_batch)))
     elif isinstance(data_item, Sequence):
         # check to make sure that the data_itements in batch have
@@ -80,19 +97,19 @@ def pseudo_collate(data_batch: Sequence) -> Any:
         transposed = list(zip(*data_batch))
 
         if isinstance(data_item, tuple):
-            return [pseudo_collate(samples)
+            return [_pseudo_collate(samples)
                     for samples in transposed]  # Compat with Pytorch.
         else:
             try:
                 return data_item_type(
-                    [pseudo_collate(samples) for samples in transposed])
+                    [_pseudo_collate(samples) for samples in transposed])
             except TypeError:
                 # The sequence type may not support `__init__(iterable)`
                 # (e.g., `range`).
-                return [pseudo_collate(samples) for samples in transposed]
+                return [_pseudo_collate(samples) for samples in transposed]
     elif isinstance(data_item, Mapping):
         return data_item_type({
-            key: pseudo_collate([d[key] for d in data_batch])
+            key: _pseudo_collate([d[key] for d in data_batch])
             for key in data_item
         })
     else:
