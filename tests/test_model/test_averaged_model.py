@@ -262,3 +262,68 @@ class TestAveragedModel(TestCase):
         ]
         for p_target, p_ema in zip(averaged_params, ema_params):
             assert_allclose(p_target, p_ema)
+
+
+class _PerTensorEMA(ExponentialMovingAverage):
+    """Overrides only ``avg_func``: must not get the foreach update of
+    ExponentialMovingAverage."""
+
+    def avg_func(self, averaged_param, source_param, steps):
+        averaged_param.mul_(0.5).add_(source_param, alpha=0.5)
+
+
+class TestForeachUpdate(TestCase):
+    """``update_parameters`` updates all parameters with ``avg_func_foreach``;
+    the result must be the same, bit for bit, as with ``avg_func`` per
+    parameter."""
+
+    def _models(self, device):
+        torch.manual_seed(0)
+        model = torch.nn.Sequential(
+            torch.nn.Conv2d(3, 8, 3), torch.nn.BatchNorm2d(8),
+            torch.nn.Linear(4, 5)).to(device)
+        return model
+
+    def _run(self, cls, device, per_tensor, **kwargs):
+        model = self._models(device)
+        averaged = cls(model, **kwargs)
+        if per_tensor:
+            averaged._avg_all = lambda avg, src: [
+                averaged.avg_func(a, s, averaged.steps)
+                for a, s in zip(avg, src)
+            ]
+        for _ in range(5):
+            with torch.no_grad():
+                for p in model.parameters():
+                    p.add_(torch.randn_like(p))
+                model[1].running_mean.add_(1)
+            averaged.update_parameters(model)
+        return averaged
+
+    def test_same_as_avg_func(self):
+        devices = ['cpu'] + (['cuda'] if torch.cuda.is_available() else [])
+        for device in devices:
+            for cls, kwargs in ((ExponentialMovingAverage, dict(momentum=0.3)),
+                                (MomentumAnnealingEMA,
+                                 dict(momentum=0.01, gamma=3)),
+                                (ExponentialMovingAverage,
+                                 dict(momentum=0.3, update_buffers=True)),
+                                (ExponentialMovingAverage,
+                                 dict(momentum=0.3, interval=2))):
+                got = self._run(cls, device, False, **kwargs)
+                ref = self._run(cls, device, True, **kwargs)
+                for (k, a), (_, b) in zip(got.state_dict().items(),
+                                          ref.state_dict().items()):
+                    self.assertTrue(torch.equal(a, b), (cls, kwargs, k))
+
+    def test_subclass_with_own_avg_func(self):
+        model = self._models('cpu')
+        averaged = _PerTensorEMA(model)
+        averaged.update_parameters(model)
+        with torch.no_grad():
+            for p in model.parameters():
+                p.add_(1)
+        averaged.update_parameters(model)
+        for p_avg, p in zip(averaged.module.parameters(), model.parameters()):
+            # 0.5 * old + 0.5 * new, not lerp with momentum 0.0002
+            torch.testing.assert_close(p_avg, p - 0.5)

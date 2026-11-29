@@ -2,7 +2,7 @@
 import logging
 from abc import abstractmethod
 from copy import deepcopy
-from typing import Optional
+from typing import List, Optional
 
 import torch
 import torch.nn as nn
@@ -103,18 +103,70 @@ class BaseAveragedModel(nn.Module):
             for k, p_avg in self.avg_parameters.items():
                 p_avg.data.copy_(src_parameters[k].data)
         elif self.steps % self.interval == 0:
-            for k, p_avg in self.avg_parameters.items():
-                if p_avg.dtype.is_floating_point:
-                    device = p_avg.device
-                    self.avg_func(p_avg.data,
-                                  src_parameters[k].data.to(device),
-                                  self.steps)
+            pairs = [(p_avg.data, src_parameters[k].data)
+                     for k, p_avg in self.avg_parameters.items()
+                     if p_avg.dtype.is_floating_point]
+            if all(a.device == b.device for a, b in pairs):
+                if pairs:
+                    averaged_params, source_params = map(list, zip(*pairs))
+                    self._avg_all(averaged_params, source_params)
+            else:
+                for p_avg, p_src in pairs:
+                    self.avg_func(p_avg, p_src.to(p_avg.device), self.steps)
         if not self.update_buffers:
             # If not update the buffers,
             # keep the buffers in sync with the source model.
-            for b_avg, b_src in zip(self.module.buffers(), model.buffers()):
-                b_avg.data.copy_(b_src.data.to(b_avg.device))
+            pairs = [
+                (b_avg.data, b_src.data)
+                for b_avg, b_src in zip(self.module.buffers(), model.buffers())
+            ]
+            if pairs and hasattr(torch, '_foreach_copy_') and all(
+                    a.device == b.device for a, b in pairs):
+                avg_buffers, src_buffers = map(list, zip(*pairs))
+                torch._foreach_copy_(avg_buffers, src_buffers)
+            else:
+                for b_avg, b_src in pairs:
+                    b_avg.copy_(b_src.to(b_avg.device))
         self.steps += 1
+
+    def avg_func_foreach(self, averaged_params: List[Tensor],
+                         source_params: List[Tensor], steps: int) -> None:
+        """Compute the average of several parameters at once.
+
+        :meth:`update_parameters` calls this method once per update with all
+        floating point parameters, instead of calling :meth:`avg_func` once
+        per parameter, if it is defined in the class that defines
+        :meth:`avg_func` or in a subclass of it. Subclasses can implement it
+        with multi-tensor (``torch._foreach_*``) operations, which update all
+        parameters with a few kernels instead of one or more per parameter.
+        The result must be the same as that of :meth:`avg_func`. The default
+        calls :meth:`avg_func` for each parameter.
+
+        Args:
+            averaged_params (list[Tensor]): The averaged parameters.
+            source_params (list[Tensor]): The source parameters, on the
+                devices of the averaged ones.
+            steps (int): The number of times the parameters have been
+                updated.
+        """
+        for averaged_param, source_param in zip(averaged_params,
+                                                source_params):
+            self.avg_func(averaged_param, source_param, steps)
+
+    def _avg_all(self, averaged_params: List[Tensor],
+                 source_params: List[Tensor]) -> None:
+        """Update with :meth:`avg_func_foreach` if it matches :meth:`avg_func`,
+        and with :meth:`avg_func` per parameter if not (e.g. in a subclass that
+        only overrides :meth:`avg_func`)."""
+
+        def owner(name):
+            return next(c for c in type(self).__mro__ if name in vars(c))
+
+        if issubclass(owner('avg_func_foreach'), owner('avg_func')):
+            self.avg_func_foreach(averaged_params, source_params, self.steps)
+        else:
+            BaseAveragedModel.avg_func_foreach(self, averaged_params,
+                                               source_params, self.steps)
 
 
 @MODELS.register_module()
@@ -207,6 +259,18 @@ class ExponentialMovingAverage(BaseAveragedModel):
         """
         averaged_param.lerp_(source_param, self.momentum)
 
+    def avg_func_foreach(self, averaged_params: List[Tensor],
+                         source_params: List[Tensor], steps: int) -> None:
+        """:meth:`avg_func` for all parameters at once (same result).
+
+        Args:
+            averaged_params (list[Tensor]): The averaged parameters.
+            source_params (list[Tensor]): The source parameters.
+            steps (int): The number of times the parameters have been
+                updated.
+        """
+        torch._foreach_lerp_(averaged_params, source_params, self.momentum)
+
 
 @MODELS.register_module()
 class MomentumAnnealingEMA(ExponentialMovingAverage):
@@ -261,3 +325,17 @@ class MomentumAnnealingEMA(ExponentialMovingAverage):
         momentum = max(self.momentum,
                        self.gamma / (self.gamma + self.steps.item()))
         averaged_param.lerp_(source_param, momentum)
+
+    def avg_func_foreach(self, averaged_params: List[Tensor],
+                         source_params: List[Tensor], steps: int) -> None:
+        """:meth:`avg_func` for all parameters at once (same result).
+
+        Args:
+            averaged_params (list[Tensor]): The averaged parameters.
+            source_params (list[Tensor]): The source parameters.
+            steps (int): The number of times the parameters have been
+                updated.
+        """
+        momentum = max(self.momentum,
+                       self.gamma / (self.gamma + self.steps.item()))
+        torch._foreach_lerp_(averaged_params, source_params, momentum)
