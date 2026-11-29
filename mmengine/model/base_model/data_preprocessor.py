@@ -1,6 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import math
-from typing import Mapping, Optional, Sequence, Union
+from collections import Counter
+from typing import Dict, List, Mapping, Optional, Sequence, Union
 
 import torch
 import torch.nn as nn
@@ -41,25 +42,86 @@ class BaseDataPreprocessor(nn.Module):
     def cast_data(self, data: CastData) -> CastData:
         """Copying data to the target device.
 
+        On CUDA devices the CPU tensors in ``data`` are copied in a few
+        large transfers (one per shared buffer, as
+        :func:`~mmengine.dataset.pseudo_collate` delivers them from data
+        loader workers, and one per dtype for the others) instead of one
+        blocking copy per tensor. The result is the same: each tensor is
+        replaced by a tensor on the device with the same shape, strides,
+        dtype and values, which shares no memory with the other tensors.
+
         Args:
             data (dict): Data returned by ``DataLoader``.
 
         Returns:
             CollatedResult: Inputs and data sample at target device.
         """
+        if type(self).cast_data is not BaseDataPreprocessor.cast_data:
+            # A subclass customizes ``cast_data``: keep the recursion through
+            # its method, one tensor at a time.
+            return self._cast_data(data, None)
+        moved: Dict[int, torch.Tensor] = {}
+        if self.device.type == 'cuda':
+            found: List[torch.Tensor] = []
+            _find_cpu_tensors(data, found)
+            # a tensor object found twice gets two copies, as before
+            counts = Counter(id(t) for t in found)
+            found = [t for t in found if counts[id(t)] == 1]
+            if len(found) > 1:
+                moved = _copy_to_device(found, self.device,
+                                        bool(self._non_blocking))
+        return self._cast_data(data, moved)
+
+    def _cast_data(self, data: CastData,
+                   moved: Optional[Dict[int, torch.Tensor]]) -> CastData:
+        """The recursion of :meth:`cast_data`.
+
+        Tensors already moved by :func:`_copy_to_device` are looked up in
+        ``moved`` by ``id``. With ``moved=None`` it recurses through
+        :meth:`cast_data`, one tensor at a time.
+        """
+
+        def cast(item):
+            if moved is None:
+                return self.cast_data(item)
+            return self._cast_data(item, moved)
+
         if isinstance(data, Mapping):
-            return {key: self.cast_data(data[key]) for key in data}
+            return {key: cast(data[key]) for key in data}
         elif isinstance(data, (str, bytes)) or data is None:
             return data
         elif isinstance(data, tuple) and hasattr(data, '_fields'):
             # namedtuple
-            return type(data)(*(self.cast_data(sample) for sample in data))  # type: ignore  # noqa: E501  # yapf:disable
+            return type(data)(*(cast(sample) for sample in data))  # type: ignore  # noqa: E501  # yapf:disable
         elif isinstance(data, Sequence):
-            return type(data)(self.cast_data(sample) for sample in data)  # type: ignore  # noqa: E501  # yapf:disable
-        elif isinstance(data, (torch.Tensor, BaseDataElement)):
+            return type(data)(cast(sample) for sample in data)  # type: ignore  # noqa: E501  # yapf:disable
+        elif isinstance(data, torch.Tensor):
+            new = moved.get(id(data)) if moved else None
+            if new is not None:
+                return new
+            return data.to(self.device, non_blocking=self._non_blocking)
+        elif isinstance(data, BaseDataElement):
+            if moved and type(data).to is BaseDataElement.to:
+                return self._data_element_to(data, moved)
             return data.to(self.device, non_blocking=self._non_blocking)
         else:
             return data
+
+    def _data_element_to(self, data: BaseDataElement,
+                         moved: Dict[int, torch.Tensor]) -> BaseDataElement:
+        """:meth:`BaseDataElement.to` with the moved tensors."""
+        new_data = data.new()
+        for k, v in data.items():
+            if hasattr(v, 'to'):
+                if isinstance(v, torch.Tensor) and id(v) in moved:
+                    v = moved[id(v)]
+                elif (isinstance(v, BaseDataElement)
+                      and type(v).to is BaseDataElement.to):
+                    v = self._data_element_to(v, moved)
+                else:
+                    v = v.to(self.device, non_blocking=self._non_blocking)
+                new_data.set_data({k: v})
+        return new_data
 
     def forward(self, data: dict, training: bool = False) -> Union[dict, list]:
         """Preprocesses the data into the model input format.
@@ -148,6 +210,98 @@ class BaseDataPreprocessor(nn.Module):
         """
         self._device = torch.device('cpu')
         return super().cpu()
+
+
+def _can_batch_copy(t: torch.Tensor) -> bool:
+    """Whether a copy of ``t`` made by :func:`_copy_to_device` is the same as
+    ``t.to(device)``."""
+    return (type(t) is torch.Tensor and t.device.type == 'cpu'
+            and t.layout == torch.strided and not t.requires_grad
+            and not t.is_quantized and not t.is_conj() and not t.is_neg()
+            and t.numel() > 0 and t.is_contiguous())
+
+
+def _find_cpu_tensors(data, out: List[torch.Tensor]) -> None:
+    """Collect the CPU tensors that :meth:`BaseDataPreprocessor.cast_data`
+    moves with ``Tensor.to`` and that :func:`_copy_to_device` can copy."""
+    if isinstance(data, Mapping):
+        for key in data:
+            _find_cpu_tensors(data[key], out)
+    elif isinstance(data, (str, bytes)) or data is None:
+        return
+    elif isinstance(data, Sequence):
+        for item in data:
+            _find_cpu_tensors(item, out)
+    elif isinstance(data, torch.Tensor):
+        if _can_batch_copy(data):
+            out.append(data)
+    elif isinstance(data, BaseDataElement):
+        # ``BaseDataElement.to`` moves the values that have ``to``; only
+        # the tensors and data elements among them are looked into
+        if type(data).to is BaseDataElement.to:
+            for value in data.values():
+                if isinstance(value, (torch.Tensor, BaseDataElement)):
+                    _find_cpu_tensors(value, out)
+
+
+def _copy_to_device(tensors: List[torch.Tensor], device: torch.device,
+                    non_blocking: bool) -> Dict[int, torch.Tensor]:
+    """Copy contiguous CPU tensors to ``device`` in a few transfers.
+
+    Tensors that are disjoint views of one storage (and use at least half
+    of it) are copied with their whole storage; the others are concatenated
+    per dtype (into pinned memory if they are all pinned) and copied at
+    once. Each result has the shape and strides of its source.
+
+    Returns:
+        dict: ``id(tensor)`` to its copy on ``device``.
+    """
+    moved: Dict[int, torch.Tensor] = {}
+    by_storage: Dict[int, List[torch.Tensor]] = {}
+    for t in tensors:
+        by_storage.setdefault(t.untyped_storage().data_ptr(), []).append(t)
+
+    loose: Dict[torch.dtype, List[torch.Tensor]] = {}
+    for group in by_storage.values():
+        storage = group[0].untyped_storage()
+        spans = sorted((t.storage_offset() * t.element_size(),
+                        t.numel() * t.element_size()) for t in group)
+        disjoint = all(start + size <= next_start
+                       for (start, size), (next_start,
+                                           _) in zip(spans, spans[1:]))
+        used = sum(size for _, size in spans)
+        if len(group) > 1 and disjoint and 2 * used >= storage.nbytes():
+            raw = torch.empty(0, dtype=torch.uint8).set_(storage)
+            gpu_storage = raw.to(
+                device, non_blocking=non_blocking).untyped_storage()
+            for t in group:
+                moved[id(t)] = torch.empty(
+                    0, dtype=t.dtype,
+                    device=device).set_(gpu_storage, t.storage_offset(),
+                                        t.shape, t.stride())
+        else:
+            for t in group:
+                loose.setdefault(t.dtype, []).append(t)
+
+    for dtype, group in loose.items():
+        if len(group) == 1:
+            t = group[0]
+            moved[id(t)] = t.to(device, non_blocking=non_blocking)
+            continue
+        flat = [t.reshape(-1) for t in group]
+        total = sum(t.numel() for t in flat)
+        pinned = all(t.is_pinned() for t in group)
+        host = torch.empty(total, dtype=dtype, pin_memory=pinned)
+        torch.cat(flat, out=host)
+        gpu_storage = host.to(
+            device, non_blocking=non_blocking).untyped_storage()
+        offset = 0
+        for t in group:
+            moved[id(t)] = torch.empty(
+                0, dtype=dtype, device=device).set_(gpu_storage, offset,
+                                                    t.shape, t.stride())
+            offset += t.numel()
+    return moved
 
 
 @MODELS.register_module()
@@ -254,6 +408,10 @@ class ImgDataPreprocessor(BaseDataPreprocessor):
         """
         data = self.cast_data(data)  # type: ignore
         _batch_inputs = data['inputs']  # type: ignore
+        if self._can_stack(_batch_inputs):
+            # Images of one size: process them as one batch tensor instead
+            # of one by one, with the same result.
+            _batch_inputs = torch.stack(_batch_inputs)
         # Process data with `pseudo_collate`.
         if is_seq_of(_batch_inputs, torch.Tensor):
             batch_inputs = []
@@ -306,3 +464,19 @@ class ImgDataPreprocessor(BaseDataPreprocessor):
         data['inputs'] = batch_inputs  # type: ignore
         data.setdefault('data_samples', None)  # type: ignore
         return data  # type: ignore
+
+    def _can_stack(self, inputs) -> bool:
+        """Whether the list of images ``inputs`` gives the same result when
+        processed as one batch: (C, H, W) tensors of one shape, dtype and
+        device, contiguous, and passing the per-image channel check."""
+        if not is_seq_of(inputs, torch.Tensor) or not inputs:
+            return False
+        first = inputs[0]
+        if first.dim() != 3 or (self._enable_normalize
+                                and self.mean.shape[0] == 3
+                                and first.shape[0] != 3):
+            return False
+        return all(
+            type(t) is torch.Tensor and t.shape == first.shape and t.dtype ==
+            first.dtype and t.device == first.device and t.is_contiguous()
+            for t in inputs)

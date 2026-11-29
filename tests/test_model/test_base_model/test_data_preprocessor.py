@@ -1,11 +1,18 @@
 # Copyright (c) OpenMMLab. All rights reserved.
+import pickle
+import unittest
+from collections import namedtuple
+from collections.abc import Mapping, Sequence
 from unittest import TestCase
+from unittest.mock import patch
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 
+from mmengine.dataset.packing import PackedBatch
 from mmengine.model import BaseDataPreprocessor, ImgDataPreprocessor
-from mmengine.structures import InstanceData
+from mmengine.structures import BaseDataElement, InstanceData
 from mmengine.testing import assert_allclose
 
 
@@ -245,3 +252,225 @@ class TestImgDataPreprocessor(TestBaseDataPreprocessor):
         inputs, data_samples = output['inputs'], output['data_sample']
         self.assertIsNone(data_samples)
         self.assertTrue(torch.is_floating_point(inputs))
+
+
+def _reference_cast_data(data, device, non_blocking=False):
+    """``BaseDataPreprocessor.cast_data`` before the batched copies."""
+    if isinstance(data, Mapping):
+        return {
+            key: _reference_cast_data(data[key], device, non_blocking)
+            for key in data
+        }
+    elif isinstance(data, (str, bytes)) or data is None:
+        return data
+    elif isinstance(data, tuple) and hasattr(data, '_fields'):
+        return type(data)(*(_reference_cast_data(sample, device, non_blocking)
+                            for sample in data))
+    elif isinstance(data, Sequence):
+        return type(data)(
+            _reference_cast_data(sample, device, non_blocking)
+            for sample in data)
+    elif isinstance(data, (torch.Tensor, BaseDataElement)):
+        return data.to(device, non_blocking=non_blocking)
+    else:
+        return data
+
+
+class _OwnTo(BaseDataElement):
+
+    def to(self, *args, **kwargs):
+        new = super().to(*args, **kwargs)
+        new.set_metainfo(dict(own_to=True))
+        return new
+
+
+_Pair = namedtuple('_Pair', ['first', 'second'])
+
+
+def _batch(pinned=False):
+    g = torch.Generator().manual_seed(0)
+    base = torch.arange(24.).view(4, 6)
+    shared = torch.rand(10, generator=g)
+    twice = torch.rand(3, generator=g)
+    samples = []
+    for i, shape in enumerate([(3, 8, 6), (3, 8, 6), (3, 10, 6)]):
+        sample = BaseDataElement(metainfo=dict(id=i))
+        sample.gt = InstanceData(
+            weights=torch.rand(1, 3, generator=g),
+            labels=torch.randint(0, 9, (1, 3), generator=g),
+            boxes=np.zeros((1, 4), dtype=np.float32))
+        sample.heatmaps = torch.rand(3, 4, 4, generator=g)
+        sample.extras = [torch.rand(2, generator=g)]  # no `to`: stays on CPU
+        sample.own = _OwnTo(x=torch.rand(2, generator=g))
+        samples.append(sample)
+    inputs = [
+        torch.randint(0, 255, s, dtype=torch.uint8, generator=g)
+        for s in [(3, 8, 6), (3, 8, 6), (3, 10, 6)]
+    ]
+    if pinned:
+        inputs = [t.pin_memory() for t in inputs]
+    return dict(
+        inputs=inputs,
+        data_samples=samples,
+        overlapping=[shared[:6], shared[4:]],
+        transposed=base.t(),
+        grad=torch.rand(2, generator=g).requires_grad_(),
+        twice=[twice, twice],
+        pair=_Pair(torch.rand(2, generator=g), 'b'),
+        scalar=torch.tensor(3),
+        empty=torch.empty(0, 2),
+        text='abc',
+        nothing=None)
+
+
+class TestBatchedCastData(TestCase):
+    """``cast_data`` copies CPU tensors to CUDA in a few transfers; the result
+    must be the same as copying each tensor with ``to``."""
+
+    def _assert_same(self, out, ref, tensors):
+        self.assertIs(type(out), type(ref))
+        if isinstance(ref, torch.Tensor):
+            self.assertEqual(out.device, ref.device)
+            self.assertEqual(out.dtype, ref.dtype)
+            self.assertEqual(out.shape, ref.shape)
+            self.assertEqual(out.stride(), ref.stride())
+            self.assertEqual(out.requires_grad, ref.requires_grad)
+            self.assertEqual(out.grad_fn is None, ref.grad_fn is None)
+            self.assertTrue(
+                torch.equal(out.detach().cpu(),
+                            ref.detach().cpu()))
+            tensors.append(out)
+        elif isinstance(ref, Mapping):
+            self.assertEqual(list(out), list(ref))
+            for key in ref:
+                self._assert_same(out[key], ref[key], tensors)
+        elif isinstance(ref, (list, tuple)):
+            self.assertEqual(len(out), len(ref))
+            for x, y in zip(out, ref):
+                self._assert_same(x, y, tensors)
+        elif isinstance(ref, BaseDataElement):
+            self.assertEqual(out.metainfo, ref.metainfo)
+            self.assertEqual(sorted(out.keys()), sorted(ref.keys()))
+            for key in ref.keys():
+                self._assert_same(out.get(key), ref.get(key), tensors)
+        elif isinstance(ref, np.ndarray):
+            np.testing.assert_array_equal(out, ref)
+        else:
+            self.assertEqual(out, ref)
+
+    def _check(self, data, non_blocking=False):
+        preprocessor = BaseDataPreprocessor(non_blocking=non_blocking)
+        preprocessor.cuda()
+        ref = _reference_cast_data(data, preprocessor.device, non_blocking)
+        out = preprocessor.cast_data(data)
+        torch.cuda.synchronize()
+        tensors = []
+        self._assert_same(out, ref, tensors)
+        # as with ``to``, no two results overlap in memory
+        spans = sorted(
+            (t.data_ptr(), t.data_ptr() + t.numel() * t.element_size())
+            for t in tensors if t.is_cuda and t.numel() > 0)
+        for (_, end), (start, _) in zip(spans, spans[1:]):
+            self.assertLessEqual(end, start)
+        return out
+
+    @unittest.skipIf(not torch.cuda.is_available(), 'requires CUDA')
+    def test_same_as_tensor_to(self):
+        self._check(_batch())
+        self._check(_batch(), non_blocking=True)
+        self._check(_batch(pinned=True))
+        self._check(_batch(pinned=True), non_blocking=True)
+        out = self._check(_batch())
+        # the images were copied in one transfer
+        ptrs = {t.untyped_storage().data_ptr() for t in out['inputs']}
+        self.assertEqual(len(ptrs), 1)
+        # one object found twice gives two tensors, as with ``to``
+        self.assertIsNot(out['twice'][0], out['twice'][1])
+        self.assertTrue(out['data_samples'][0].own.metainfo['own_to'])
+
+    @unittest.skipIf(not torch.cuda.is_available(), 'requires CUDA')
+    def test_packed_batch(self):
+        # tensors that are views of one buffer per dtype, as pseudo_collate
+        # sends them from data loader workers
+        batch = _batch()
+        for key in ('overlapping', 'transposed', 'grad', 'twice'):
+            batch.pop(key)
+        packed = pickle.loads(pickle.dumps(PackedBatch(batch)))
+        ptrs = {t.untyped_storage().data_ptr() for t in packed['inputs']}
+        self.assertEqual(len(ptrs), 1)
+        out = self._check(packed)
+        ptrs = {t.untyped_storage().data_ptr() for t in out['inputs']}
+        self.assertEqual(len(ptrs), 1)
+        self._check(packed, non_blocking=True)
+
+    @unittest.skipIf(not torch.cuda.is_available(), 'requires CUDA')
+    def test_subclass_with_own_cast_data(self):
+        seen = []
+
+        class Own(BaseDataPreprocessor):
+
+            def cast_data(self, data):
+                seen.append(type(data))
+                return super().cast_data(data)
+
+        preprocessor = Own().cuda()
+        ref = _reference_cast_data(_batch(), preprocessor.device)
+        out = preprocessor.cast_data(_batch())
+        self._assert_same(out, ref, [])
+        # called for the nested items too, as before
+        self.assertIn(torch.Tensor, seen)
+
+    def test_cpu_is_unchanged(self):
+        preprocessor = BaseDataPreprocessor()
+        data = _batch()
+        out = preprocessor.cast_data(data)
+        self.assertIs(out['inputs'][0], data['inputs'][0])
+
+
+class TestImgDataPreprocessorStack(TestCase):
+    """Images of one size are processed as one batch; the result must be the
+    same as processing them one by one."""
+
+    def _compare(self, inputs, **kwargs):
+        preprocessor = ImgDataPreprocessor(**kwargs)
+        if inputs[0].is_cuda:
+            preprocessor.cuda()
+        out = preprocessor(dict(inputs=list(inputs)))['inputs']
+        with patch.object(ImgDataPreprocessor, '_can_stack',
+                          lambda self, inputs: False):
+            ref = preprocessor(dict(inputs=list(inputs)))['inputs']
+        self.assertEqual(out.shape, ref.shape)
+        self.assertEqual(out.dtype, ref.dtype)
+        self.assertEqual(out.stride(), ref.stride())
+        self.assertTrue(torch.equal(out, ref))
+
+    def test_same_as_one_by_one(self):
+        devices = ['cpu'] + (['cuda'] if torch.cuda.is_available() else [])
+        for device in devices:
+            g = torch.Generator().manual_seed(0)
+            same = [
+                torch.randint(
+                    0, 255, (3, 30, 22), generator=g,
+                    dtype=torch.uint8).to(device) for _ in range(4)
+            ]
+            for kwargs in (dict(),
+                           dict(
+                               mean=[123.675, 116.28, 103.53],
+                               std=[58.395, 57.12, 57.375],
+                               bgr_to_rgb=True),
+                           dict(
+                               mean=[127.5],
+                               std=[127.5],
+                               pad_size_divisor=32,
+                               pad_value=3)):
+                self._compare(same, **kwargs)
+                self._compare(same[:1], **kwargs)
+                self._compare([t.float() for t in same], **kwargs)
+                mixed = same[:2] + [same[2][:, :20]]
+                self._compare(mixed, **kwargs)
+
+    def test_checks_are_kept(self):
+        preprocessor = ImgDataPreprocessor(mean=[0, 0, 0], std=[1, 1, 1])
+        gray = [torch.zeros(1, 4, 4), torch.zeros(1, 4, 4)]
+        with self.assertRaisesRegex(AssertionError, 'shape of'):
+            preprocessor(dict(inputs=gray))
