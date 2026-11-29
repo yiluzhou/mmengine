@@ -1,4 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
+import copy
 import math
 from collections import Counter
 from typing import Dict, List, Mapping, Optional, Sequence, Union
@@ -86,7 +87,15 @@ class BaseDataPreprocessor(nn.Module):
                 return self.cast_data(item)
             return self._cast_data(item, moved)
 
-        if isinstance(data, Mapping):
+        # fast paths for the plain containers, same as the branches below
+        if type(data) is list:
+            return [cast(sample) for sample in data]  # type: ignore
+        elif type(data) is tuple:
+            return tuple(cast(sample) for sample in data)  # type: ignore
+        elif type(data) is dict:
+            return {key: cast(value)
+                    for key, value in data.items()}  # type: ignore
+        elif isinstance(data, Mapping):
             return {key: cast(data[key]) for key in data}
         elif isinstance(data, (str, bytes)) or data is None:
             return data
@@ -109,7 +118,50 @@ class BaseDataPreprocessor(nn.Module):
 
     def _data_element_to(self, data: BaseDataElement,
                          moved: Dict[int, torch.Tensor]) -> BaseDataElement:
-        """:meth:`BaseDataElement.to` with the moved tensors."""
+        """:meth:`BaseDataElement.to` with the moved tensors.
+
+        ``BaseDataElement.to`` builds the copy with ``new()``, which sets
+        every field again through ``__setattr__`` and its checks. For data
+        elements that use the base class's machinery, the copy is built
+        directly instead: same class, a deep copy of the metainfo (as
+        ``new()`` makes), the same field names, and the same data values
+        except the moved ones, which have the shapes of the values they
+        replace.
+        """
+        cls = type(data)
+        if not _is_plain_element(cls) or any(
+                isinstance(getattr(cls, k, None), property)
+                for k in data._metainfo_fields):
+            return self._data_element_to_by_api(data, moved)
+        values = data.__dict__
+        new_data = object.__new__(cls)
+        new_values = new_data.__dict__
+        new_values['_metainfo_fields'] = set(data._metainfo_fields)
+        new_values['_data_fields'] = set(data._data_fields)
+        new_values.update(
+            copy.deepcopy({k: values[k]
+                           for k in data._metainfo_fields}))
+        for k in data.keys():
+            v = getattr(data, k)
+            if hasattr(v, 'to'):
+                if isinstance(v, torch.Tensor) and id(v) in moved:
+                    v = moved[id(v)]
+                elif (isinstance(v, BaseDataElement)
+                      and type(v).to is BaseDataElement.to):
+                    v = self._data_element_to(v, moved)
+                else:
+                    v = v.to(self.device, non_blocking=self._non_blocking)
+            if isinstance(getattr(cls, k, None), property):
+                setattr(new_data, k, v)  # through the property's setter
+            else:
+                new_values[k] = v
+        return new_data
+
+    def _data_element_to_by_api(
+            self, data: BaseDataElement,
+            moved: Dict[int, torch.Tensor]) -> BaseDataElement:
+        """:meth:`BaseDataElement.to` with the moved tensors, through the data
+        element's own ``new`` and ``set_data``."""
         new_data = data.new()
         for k, v in data.items():
             if hasattr(v, 'to'):
@@ -212,6 +264,29 @@ class BaseDataPreprocessor(nn.Module):
         return super().cpu()
 
 
+_PLAIN_ELEMENTS: Dict[type, bool] = {}
+
+
+def _is_plain_element(cls: type) -> bool:
+    """Whether a data element class copies itself with BaseDataElement's own
+    methods, which ``_data_element_to`` reproduces."""
+    plain = _PLAIN_ELEMENTS.get(cls)
+    if plain is None:
+        from mmengine.structures import InstanceData, PixelData
+        names = ('__init__', 'new', 'to', 'set_metainfo', 'set_data',
+                 'set_field', 'keys', 'items', 'metainfo_keys',
+                 'metainfo_items')
+        plain = (
+            all(getattr(cls, n) is getattr(BaseDataElement, n)
+                for n in names) and cls.__setattr__
+            in (BaseDataElement.__setattr__, InstanceData.__setattr__,
+                PixelData.__setattr__)
+            and not any('__slots__' in vars(c)
+                        for c in cls.__mro__ if c is not object))
+        _PLAIN_ELEMENTS[cls] = plain
+    return plain
+
+
 def _can_batch_copy(t: torch.Tensor) -> bool:
     """Whether a copy of ``t`` made by :func:`_copy_to_device` is the same as
     ``t.to(device)``."""
@@ -224,7 +299,14 @@ def _can_batch_copy(t: torch.Tensor) -> bool:
 def _find_cpu_tensors(data, out: List[torch.Tensor]) -> None:
     """Collect the CPU tensors that :meth:`BaseDataPreprocessor.cast_data`
     moves with ``Tensor.to`` and that :func:`_copy_to_device` can copy."""
-    if isinstance(data, Mapping):
+    cls = type(data)
+    if cls is list or cls is tuple:  # fast paths, same branches as below
+        for item in data:
+            _find_cpu_tensors(item, out)
+    elif cls is dict:
+        for value in data.values():
+            _find_cpu_tensors(value, out)
+    elif isinstance(data, Mapping):
         for key in data:
             _find_cpu_tensors(data[key], out)
     elif isinstance(data, (str, bytes)) or data is None:

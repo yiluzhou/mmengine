@@ -276,6 +276,19 @@ def _reference_cast_data(data, device, non_blocking=False):
         return data
 
 
+class _WithProperty(BaseDataElement):
+    """A field behind a property, like the data samples of the OpenMMLab
+    libraries."""
+
+    @property
+    def gt(self):
+        return self._gt
+
+    @gt.setter
+    def gt(self, value):
+        self.set_field(value, '_gt', dtype=InstanceData)
+
+
 class _OwnTo(BaseDataElement):
 
     def to(self, *args, **kwargs):
@@ -294,7 +307,8 @@ def _batch(pinned=False):
     twice = torch.rand(3, generator=g)
     samples = []
     for i, shape in enumerate([(3, 8, 6), (3, 8, 6), (3, 10, 6)]):
-        sample = BaseDataElement(metainfo=dict(id=i))
+        sample = _WithProperty(
+            metainfo=dict(id=i, ann=dict(box=[1.0, 2.0], ids=[i])))
         sample.gt = InstanceData(
             weights=torch.rand(1, 3, generator=g),
             labels=torch.randint(0, 9, (1, 3), generator=g),
@@ -350,6 +364,8 @@ class TestBatchedCastData(TestCase):
                 self._assert_same(x, y, tensors)
         elif isinstance(ref, BaseDataElement):
             self.assertEqual(out.metainfo, ref.metainfo)
+            self.assertEqual(out._metainfo_fields, ref._metainfo_fields)
+            self.assertEqual(out._data_fields, ref._data_fields)
             self.assertEqual(sorted(out.keys()), sorted(ref.keys()))
             for key in ref.keys():
                 self._assert_same(out.get(key), ref.get(key), tensors)
@@ -380,7 +396,13 @@ class TestBatchedCastData(TestCase):
         self._check(_batch(), non_blocking=True)
         self._check(_batch(pinned=True))
         self._check(_batch(pinned=True), non_blocking=True)
-        out = self._check(_batch())
+        data = _batch()
+        out = self._check(data)
+        # the metainfo is a deep copy, as with ``to``
+        self.assertIsNot(out['data_samples'][0].ann,
+                         data['data_samples'][0].ann)
+        self.assertIsInstance(out['data_samples'][0].gt, InstanceData)
+        self.assertTrue(out['data_samples'][0].gt.weights.is_cuda)
         # the images were copied in one transfer
         ptrs = {t.untyped_storage().data_ptr() for t in out['inputs']}
         self.assertEqual(len(ptrs), 1)
