@@ -12,6 +12,69 @@ from mmengine.registry import OPTIM_WRAPPERS
 from mmengine.utils.dl_utils import has_batch_norm
 from .base import BaseOptimWrapper
 
+# Optimizers whose step updates each parameter on its own, with the
+# hyperparameters of its group: groups with identical hyperparameters can be
+# stepped together with the same result.
+_GROUP_MERGEABLE = (torch.optim.SGD, torch.optim.Adam, torch.optim.AdamW)
+_PLAIN_TYPES = (bool, int, float, str, type(None))
+
+
+def _hyperparameter_key(group: dict) -> Optional[tuple]:
+    """The hyperparameters of a param group as a hashable key, or None if a
+    value is not a plain number, string, bool, None or tuple of those."""
+    items = []
+    for name, value in group.items():
+        if name == 'params':
+            continue
+        if not (type(value) in _PLAIN_TYPES or
+                (type(value) is tuple
+                 and all(type(v) in _PLAIN_TYPES for v in value))):
+            return None
+        items.append((name, type(value), value))
+    return tuple(sorted(items, key=lambda item: item[0]))
+
+
+@contextmanager
+def merged_param_groups(optimizer: Optimizer):
+    """Let ``optimizer.step`` see param groups with identical hyperparameters
+    as one group.
+
+    Optimizer constructors with ``paramwise_cfg`` create one param group per
+    parameter, and PyTorch's optimizers run their multi-tensor (foreach)
+    kernels once per group, so a step launches several small kernels per
+    parameter. For :class:`torch.optim.SGD`, :class:`torch.optim.Adam` and
+    :class:`torch.optim.AdamW`, which update each parameter on its own with
+    the hyperparameters of its group, stepping the parameters of groups with
+    equal hyperparameters together gives the same result in a few kernels.
+    ``optimizer.param_groups`` is restored when the context exits, so
+    schedulers, checkpoints and logging see the groups as built. Other
+    optimizers, and groups with hyperparameters that are not plain values
+    (e.g. tensors), are left as they are.
+
+    Args:
+        optimizer (Optimizer): The optimizer about to be stepped.
+    """
+    groups = optimizer.param_groups
+    merged: Dict[tuple, dict] = {}
+    if type(optimizer) in _GROUP_MERGEABLE and len(groups) > 1:
+        for group in groups:
+            key = _hyperparameter_key(group)
+            if key is None:
+                merged = {}
+                break
+            if key not in merged:
+                merged[key] = {k: v for k, v in group.items() if k != 'params'}
+                merged[key]['params'] = []
+            merged[key]['params'].extend(group['params'])
+    if not merged or len(merged) == len(groups):
+        yield
+        return
+    optimizer.param_groups = list(merged.values())
+    try:
+        yield
+    finally:
+        optimizer.param_groups = groups
+
 
 @OPTIM_WRAPPERS.register_module()
 class OptimWrapper(BaseOptimWrapper):
@@ -250,7 +313,8 @@ class OptimWrapper(BaseOptimWrapper):
         """
         if self.clip_grad_kwargs:
             self._clip_grad()
-        self.optimizer.step(**kwargs)
+        with merged_param_groups(self.optimizer):
+            self.optimizer.step(**kwargs)
 
     @contextmanager
     def optim_context(self, model: nn.Module):

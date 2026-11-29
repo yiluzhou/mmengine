@@ -10,7 +10,7 @@ from mmengine.device import (is_cuda_available, is_mlu_available,
 from mmengine.registry import OPTIM_WRAPPERS
 from mmengine.utils import digit_version
 from mmengine.utils.dl_utils import TORCH_VERSION
-from .optimizer_wrapper import OptimWrapper
+from .optimizer_wrapper import OptimWrapper, merged_param_groups
 
 if is_npu_available():
     from torch.npu.amp import GradScaler
@@ -136,7 +136,8 @@ class AmpOptimWrapper(OptimWrapper):
         if self.clip_grad_kwargs:
             self.loss_scaler.unscale_(self.optimizer)
             self._clip_grad()
-        self.loss_scaler.step(self.optimizer, **kwargs)
+        with merged_param_groups(self.optimizer):
+            self.loss_scaler.step(self.optimizer, **kwargs)
         self.loss_scaler.update(self._scale_update_param)
 
     def state_dict(self) -> dict:

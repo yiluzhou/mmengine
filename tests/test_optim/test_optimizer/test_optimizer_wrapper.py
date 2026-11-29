@@ -1,8 +1,9 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import os
 import unittest
+from contextlib import nullcontext
 from unittest import TestCase
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import torch
 import torch.distributed as torch_dist
@@ -551,3 +552,124 @@ class TestAmpOptimWrapper(TestCase):
             x = torch.randn(1, 1, 1, 1).cuda()
             y = nn.Conv2d(1, 1, 1).cuda()(x)
             self.assertEqual(y.dtype, target_dtype)
+
+
+class TestMergedParamGroups(TestCase):
+    """Stepping groups with identical hyperparameters together must give the
+    same parameters and states as stepping them one by one."""
+
+    def _groups(self, model):
+        # one group per parameter, as with paramwise_cfg, with two
+        # different weight decays and one different learning rate
+        groups = []
+        for i, p in enumerate(model.parameters()):
+            groups.append(
+                dict(
+                    params=[p],
+                    weight_decay=0.0 if p.dim() == 1 else 0.05,
+                    lr=0.01 if i else 0.02))
+        return groups
+
+    def _run(self,
+             optim_cls,
+             merge,
+             wrapper_cls=OptimWrapper,
+             device='cpu',
+             **kwargs):
+        from mmengine.optim.optimizer import amp_optimizer_wrapper as aw
+        from mmengine.optim.optimizer import optimizer_wrapper as ow
+        torch.manual_seed(0)
+        model = nn.Sequential(
+            nn.Conv2d(3, 4, 3), nn.BatchNorm2d(4), nn.Flatten(),
+            nn.Linear(4 * 6 * 6, 3)).to(device)
+        optimizer = optim_cls(self._groups(model), **kwargs)
+        wrapper = wrapper_cls(optimizer=optimizer)
+        groups = optimizer.param_groups
+        g = torch.Generator().manual_seed(1)
+        for _ in range(4):
+            x = torch.randn(2, 3, 8, 8, generator=g).to(device)
+            with wrapper.optim_context(model):
+                loss = model(x).square().mean()
+            if merge:
+                wrapper.update_params(loss)
+            else:
+                # the step as before: one group at a time
+                with patch.object(ow, 'merged_param_groups',
+                                  lambda optimizer: nullcontext()), \
+                        patch.object(aw, 'merged_param_groups',
+                                     lambda optimizer: nullcontext()):
+                    wrapper.update_params(loss)
+            # the groups seen by schedulers and checkpoints are unchanged
+            self.assertIs(optimizer.param_groups, groups)
+        return model, optimizer
+
+    def _assert_same(self, a, b):
+        for x, y in zip(a[0].state_dict().values(),
+                        b[0].state_dict().values()):
+            self.assertTrue(torch.equal(x, y))
+        for p, q in zip(a[0].parameters(), b[0].parameters()):
+            for key in a[1].state[p]:
+                self.assertTrue(
+                    torch.equal(a[1].state[p][key], b[1].state[q][key]))
+
+    def test_same_result(self):
+        devices = ['cpu'] + (['cuda'] if torch.cuda.is_available() else [])
+        for device in devices:
+            for optim_cls, kwargs in (
+                (torch.optim.SGD, dict(lr=0.01, momentum=0.9)),
+                (torch.optim.SGD, dict(lr=0.01, momentum=0.9, nesterov=True)),
+                (torch.optim.Adam, dict(lr=0.01)),
+                (torch.optim.AdamW, dict(lr=0.01)),
+                (torch.optim.AdamW, dict(lr=0.01, amsgrad=True)),
+            ):
+                self._assert_same(
+                    self._run(optim_cls, True, device=device, **kwargs),
+                    self._run(optim_cls, False, device=device, **kwargs))
+
+    @unittest.skipIf(not torch.cuda.is_available(), 'requires CUDA')
+    def test_same_result_amp(self):
+        self._assert_same(
+            self._run(
+                torch.optim.AdamW,
+                True,
+                wrapper_cls=AmpOptimWrapper,
+                device='cuda',
+                lr=0.01),
+            self._run(
+                torch.optim.AdamW,
+                False,
+                wrapper_cls=AmpOptimWrapper,
+                device='cuda',
+                lr=0.01))
+
+    def test_merging(self):
+        from mmengine.optim.optimizer.optimizer_wrapper import \
+            merged_param_groups
+        model = nn.Linear(3, 2)
+        optimizer = torch.optim.SGD(
+            [dict(params=[model.weight]),
+             dict(params=[model.bias])], lr=0.1)
+        groups = optimizer.param_groups
+        with merged_param_groups(optimizer):
+            self.assertEqual(len(optimizer.param_groups), 1)
+            self.assertEqual(optimizer.param_groups[0]['params'],
+                             [model.weight, model.bias])
+        self.assertIs(optimizer.param_groups, groups)
+        # different hyperparameters, tensors as values, other optimizers
+        for optimizer in (torch.optim.SGD(
+            [dict(params=[model.weight]),
+             dict(params=[model.bias], lr=0.2)],
+                lr=0.1),
+                          torch.optim.SGD([
+                              dict(
+                                  params=[model.weight], lr=torch.tensor(0.1)),
+                              dict(params=[model.bias], lr=torch.tensor(0.1))
+                          ],
+                                          lr=0.1),
+                          torch.optim.RMSprop([
+                              dict(params=[model.weight]),
+                              dict(params=[model.bias])
+                          ],
+                                              lr=0.1)):
+            with merged_param_groups(optimizer):
+                self.assertEqual(len(optimizer.param_groups), 2)
