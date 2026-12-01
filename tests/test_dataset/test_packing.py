@@ -6,7 +6,7 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader, Dataset
 
-from mmengine.dataset import pseudo_collate
+from mmengine.dataset import default_collate, pseudo_collate
 from mmengine.dataset.packing import PackedBatch
 from mmengine.structures import BaseDataElement, InstanceData, PixelData
 
@@ -34,6 +34,15 @@ class _DS(Dataset):
 
     def __getitem__(self, i):
         return _sample(i, self.shapes[i])
+
+
+class _FixedDS(_DS):
+    """Samples that ``default_collate`` can stack."""
+
+    def __getitem__(self, i):
+        sample = super().__getitem__(i)
+        sample['extra'] = [torch.arange(3) + i]
+        return sample
 
 
 def _special():
@@ -162,3 +171,40 @@ class TestPackedBatch(TestCase):
             pin_memory=torch.cuda.is_available())
         for a, b in zip(loader, ref):
             _assert_same_batch(self, a, b)
+
+    def test_default_collate_with_workers(self):
+        # default_collate stacks the inputs (in shared memory, as PyTorch's
+        # collate does in a worker) and packs the data sample tensors
+        ds = _FixedDS([(3, 32, 24)] * 8)
+        ref = [
+            default_collate([ds[i] for i in range(j, j + 4)])
+            for j in range(0, 8, 4)
+        ]
+        self.assertNotIsInstance(ref[0], PackedBatch)
+        for pin in (False, torch.cuda.is_available()):
+            loader = DataLoader(
+                ds,
+                batch_size=4,
+                num_workers=2,
+                collate_fn=default_collate,
+                pin_memory=pin)
+            got = list(loader)
+            self.assertEqual(len(got), len(ref))
+            for a, b in zip(got, ref):
+                self.assertIs(type(a), dict)
+                _same_tensor(self, a['inputs'], b['inputs'])
+                _same_tensor(self, a['extra'][0], b['extra'][0])
+                for x, y in zip(a['data_samples'], b['data_samples']):
+                    self.assertEqual(x.metainfo, y.metainfo)
+                    _same_tensor(self, x.gt_instances.weights,
+                                 y.gt_instances.weights)
+                    _same_tensor(self, x.gt_fields.heatmaps,
+                                 y.gt_fields.heatmaps)
+                    _same_tensor(self, x.score, y.score)
+                if not pin:
+                    # the data sample tensors arrive in one buffer per dtype
+                    ptrs = {
+                        x.score.untyped_storage().data_ptr()
+                        for x in a['data_samples']
+                    }
+                    self.assertEqual(len(ptrs), 1)

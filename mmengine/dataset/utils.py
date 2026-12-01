@@ -142,7 +142,23 @@ def default_collate(data_batch: Sequence) -> Any:
         Any: Data in the same format as the data_itement of ``data_batch``, of which
         tensors have been stacked, and ndarray, int, float have been
         converted to tensors.
+
+    Note:
+        Inside a data loader worker process a ``dict`` batch is returned as
+        a :class:`~mmengine.dataset.packing.PackedBatch`, which sends its
+        tensors (the stacked inputs and the tensors in the data samples) to
+        the main process as one shared-memory buffer per dtype instead of
+        one per tensor. The main process receives a plain ``dict``, the same
+        as without the worker.
     """  # noqa: E501
+    batch = _default_collate(data_batch)
+    if type(batch) is dict and get_worker_info() is not None:
+        batch = PackedBatch(batch)
+    return batch
+
+
+def _default_collate(data_batch: Sequence) -> Any:
+    """The recursion of :func:`default_collate`."""
     data_item = data_batch[0]
     data_item_type = type(data_item)
 
@@ -150,7 +166,7 @@ def default_collate(data_batch: Sequence) -> Any:
         return data_batch
     elif isinstance(data_item, tuple) and hasattr(data_item, '_fields'):
         # named_tuple
-        return data_item_type(*(default_collate(samples)
+        return data_item_type(*(_default_collate(samples)
                                 for samples in zip(*data_batch)))
     elif isinstance(data_item, Sequence):
         # check to make sure that the data_itements in batch have
@@ -163,19 +179,19 @@ def default_collate(data_batch: Sequence) -> Any:
         transposed = list(zip(*data_batch))
 
         if isinstance(data_item, tuple):
-            return [default_collate(samples)
+            return [_default_collate(samples)
                     for samples in transposed]  # Compat with Pytorch.
         else:
             try:
                 return data_item_type(
-                    [default_collate(samples) for samples in transposed])
+                    [_default_collate(samples) for samples in transposed])
             except TypeError:
                 # The sequence type may not support `__init__(iterable)`
                 # (e.g., `range`).
-                return [default_collate(samples) for samples in transposed]
+                return [_default_collate(samples) for samples in transposed]
     elif isinstance(data_item, Mapping):
         return data_item_type({
-            key: default_collate([d[key] for d in data_batch])
+            key: _default_collate([d[key] for d in data_batch])
             for key in data_item
         })
     else:
