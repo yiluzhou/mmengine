@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import hashlib
+import io
 import logging
 import os
 import os.path as osp
@@ -8,6 +9,8 @@ from collections import deque
 from math import inf
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Union
+
+import torch
 
 from mmengine.dist import is_main_process, master_only
 from mmengine.fileio import FileClient, get_file_backend
@@ -292,6 +295,7 @@ class CheckpointHook(Hook):
         runner.logger.info(f'Checkpoints will be saved to {self.out_dir}.')
 
         if self.save_best is not None:
+            self._recover_best_ckpt(runner)
             if len(self.key_indicators) == 1:
                 if 'best_ckpt' not in runner.message_hub.runtime_info:
                     self.best_ckpt_path = None
@@ -326,6 +330,65 @@ class CheckpointHook(Hook):
 
             self.keep_ckpt_ids: deque = deque(keep_ckpt_ids,
                                               self.max_keep_ckpts)
+
+    def _recover_best_ckpt(self, runner) -> None:
+        """Recover the best checkpoint saved right before an interruption.
+
+        After a validation finds a new best score,
+        :meth:`_save_best_checkpoint` saves the best checkpoint and then
+        saves the regular checkpoint of the same epoch (or iteration) again,
+        so that the regular checkpoint knows the new best score and best
+        checkpoint. If training is interrupted between the two saves, the
+        regular checkpoint that
+        training resumes from still has the older best score: the new best
+        checkpoint would stay on disk forever and later results would be
+        compared with the older score. The best checkpoint itself holds the
+        new information, so take it from there.
+        """
+        step = runner.epoch if self.by_epoch else runner.iter
+        if step == 0:
+            return
+        suffix = '_' + self.filename_tmpl.format(step).replace('/', '_')
+        try:
+            names = [
+                name for name in self.file_backend.list_dir_or_file(
+                    self.out_dir, list_dir=False)
+                if name.startswith('best_') and name.endswith(suffix)
+            ]
+        except Exception:
+            return
+        info = runner.message_hub.runtime_info
+        for name in sorted(names):
+            path = self.file_backend.join_path(self.out_dir, name)
+            known = [
+                v for k, v in info.items()
+                if k.startswith('best_ckpt') and isinstance(v, str)
+            ]
+            if any(osp.basename(v) == name for v in known):
+                continue
+            try:
+                ckpt = torch.load(
+                    io.BytesIO(self.file_backend.get(path)),
+                    map_location='cpu',
+                    weights_only=False)
+                saved = ckpt['message_hub']['runtime_info']
+            except Exception as e:
+                runner.logger.warning(
+                    f'Could not read the best checkpoint {path}: {e}')
+                continue
+            for ckpt_key, value in saved.items():
+                if not (ckpt_key.startswith('best_ckpt') and isinstance(
+                        value, str) and osp.basename(value) == name):
+                    continue
+                score_key = 'best_score' + ckpt_key[len('best_ckpt'):]
+                if score_key not in saved:
+                    continue
+                runner.message_hub.update_info(score_key, saved[score_key])
+                runner.message_hub.update_info(ckpt_key, path)
+                runner.logger.info(
+                    f'Recovered the best checkpoint {name} '
+                    f'({score_key}: {saved[score_key]}), saved after '
+                    'the checkpoint training resumes from.')
 
     def after_train_epoch(self, runner) -> None:
         """Save the checkpoint and synchronize buffers after each epoch.

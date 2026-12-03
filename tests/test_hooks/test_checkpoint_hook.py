@@ -431,6 +431,47 @@ class TestCheckpointHook(RunnerTestCase):
         self.assertTrue(osp.isfile(osp.join(cfg.work_dir, 'epoch_3.pth')))
         self.assertFalse(osp.exists(epoch_1))
 
+    def test_resume_recovers_best_ckpt(self):
+        # Training was interrupted after a validation saved a new best
+        # checkpoint but before the epoch checkpoint was saved again with
+        # the new best score: resuming takes the best score from the best
+        # checkpoint, and the next better result replaces that checkpoint.
+        cfg = copy.deepcopy(self.epoch_based_cfg)
+        runner = self.build_runner(cfg)
+        runner.optim_wrapper = runner.build_optim_wrapper(runner.optim_wrapper)
+        best_1 = osp.join(cfg.work_dir, 'best_test_acc_epoch_1.pth')
+        runner.message_hub.update_info('best_score', 0.7)
+        runner.message_hub.update_info('best_ckpt', best_1)
+        runner.save_checkpoint(
+            cfg.work_dir, 'best_test_acc_epoch_1.pth', by_epoch=False)
+        runner.message_hub.runtime_info.pop('best_score')
+        runner.message_hub.runtime_info.pop('best_ckpt')
+
+        runner.train_loop._epoch = 1  # resumed from epoch_1.pth
+        checkpoint_hook = CheckpointHook(
+            interval=1, save_best='test/acc', rule='greater')
+        checkpoint_hook.before_train(runner)
+        self.assertEqual(runner.message_hub.get_info('best_score'), 0.7)
+        self.assertEqual(checkpoint_hook.best_ckpt_path, best_1)
+
+        # a worse result is not the best
+        runner.train_loop._epoch = 2
+        checkpoint_hook._save_best_checkpoint(runner, {'test/acc': 0.6})
+        self.assertTrue(osp.isfile(best_1))
+        # a better one replaces the recovered best checkpoint
+        runner.train_loop._epoch = 3
+        checkpoint_hook._save_best_checkpoint(runner, {'test/acc': 0.8})
+        self.assertFalse(osp.exists(best_1))
+        self.assertTrue(
+            osp.isfile(osp.join(cfg.work_dir, 'best_test_acc_epoch_3.pth')))
+
+        # nothing to recover when training starts from scratch
+        runner2 = self.build_runner(copy.deepcopy(self.epoch_based_cfg))
+        checkpoint_hook = CheckpointHook(
+            interval=1, save_best='test/acc', rule='greater')
+        checkpoint_hook.before_train(runner2)
+        self.assertNotIn('best_score', runner2.message_hub.runtime_info)
+
     def test_after_train_iter(self):
         # by epoch is True
         cfg = copy.deepcopy(self.epoch_based_cfg)
