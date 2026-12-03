@@ -14,7 +14,7 @@ import torch
 
 import mmengine
 from mmengine.dist import get_dist_info
-from mmengine.fileio import FileClient, get_file_backend
+from mmengine.fileio import FileClient, LocalBackend, get_file_backend
 from mmengine.fileio import load as load_file
 from mmengine.logging import print_log
 from mmengine.model import BaseTTAModel, is_model_wrapper
@@ -794,7 +794,33 @@ def save_checkpoint(checkpoint,
 
         with io.BytesIO() as f:
             torch.save(checkpoint, f)
-            file_backend.put(f.getvalue(), filename)
+            if isinstance(file_backend, LocalBackend):
+                _atomic_write(f.getvalue(), str(filename))
+            else:
+                file_backend.put(f.getvalue(), filename)
+
+
+def _atomic_write(data: bytes, filename: str) -> None:
+    """Write ``data`` to a local file in one step.
+
+    The data goes to a temporary file in the same directory, which is
+    flushed to disk and then renamed to ``filename``. An interruption, a
+    full disk or a crash of the machine while saving leaves either the
+    complete new file or the previous file, never a truncated checkpoint
+    that resuming would fail to load.
+    """
+    mmengine.mkdir_or_exist(osp.dirname(osp.abspath(filename)))
+    tmp = f'{filename}.tmp'
+    try:
+        with open(tmp, 'wb') as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, filename)
+    except BaseException:
+        if osp.exists(tmp):
+            os.remove(tmp)
+        raise
 
 
 def find_latest_checkpoint(path: str) -> Optional[str]:

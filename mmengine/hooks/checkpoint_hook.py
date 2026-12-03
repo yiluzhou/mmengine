@@ -1,12 +1,16 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import hashlib
+import io
 import logging
+import os
 import os.path as osp
 import pickle
 from collections import deque
 from math import inf
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Union
+
+import torch
 
 from mmengine.dist import is_main_process, master_only
 from mmengine.fileio import FileClient, get_file_backend
@@ -291,6 +295,7 @@ class CheckpointHook(Hook):
         runner.logger.info(f'Checkpoints will be saved to {self.out_dir}.')
 
         if self.save_best is not None:
+            self._recover_best_ckpt(runner)
             if len(self.key_indicators) == 1:
                 if 'best_ckpt' not in runner.message_hub.runtime_info:
                     self.best_ckpt_path = None
@@ -325,6 +330,65 @@ class CheckpointHook(Hook):
 
             self.keep_ckpt_ids: deque = deque(keep_ckpt_ids,
                                               self.max_keep_ckpts)
+
+    def _recover_best_ckpt(self, runner) -> None:
+        """Recover the best checkpoint saved right before an interruption.
+
+        After a validation finds a new best score,
+        :meth:`_save_best_checkpoint` saves the best checkpoint and then
+        saves the regular checkpoint of the same epoch (or iteration) again,
+        so that the regular checkpoint knows the new best score and best
+        checkpoint. If training is interrupted between the two saves, the
+        regular checkpoint that
+        training resumes from still has the older best score: the new best
+        checkpoint would stay on disk forever and later results would be
+        compared with the older score. The best checkpoint itself holds the
+        new information, so take it from there.
+        """
+        step = runner.epoch if self.by_epoch else runner.iter
+        if step == 0:
+            return
+        suffix = '_' + self.filename_tmpl.format(step).replace('/', '_')
+        try:
+            names = [
+                name for name in self.file_backend.list_dir_or_file(
+                    self.out_dir, list_dir=False)
+                if name.startswith('best_') and name.endswith(suffix)
+            ]
+        except Exception:
+            return
+        info = runner.message_hub.runtime_info
+        for name in sorted(names):
+            path = self.file_backend.join_path(self.out_dir, name)
+            known = [
+                v for k, v in info.items()
+                if k.startswith('best_ckpt') and isinstance(v, str)
+            ]
+            if any(osp.basename(v) == name for v in known):
+                continue
+            try:
+                ckpt = torch.load(
+                    io.BytesIO(self.file_backend.get(path)),
+                    map_location='cpu',
+                    weights_only=False)
+                saved = ckpt['message_hub']['runtime_info']
+            except Exception as e:
+                runner.logger.warning(
+                    f'Could not read the best checkpoint {path}: {e}')
+                continue
+            for ckpt_key, value in saved.items():
+                if not (ckpt_key.startswith('best_ckpt') and isinstance(
+                        value, str) and osp.basename(value) == name):
+                    continue
+                score_key = 'best_score' + ckpt_key[len('best_ckpt'):]
+                if score_key not in saved:
+                    continue
+                runner.message_hub.update_info(score_key, saved[score_key])
+                runner.message_hub.update_info(ckpt_key, path)
+                runner.logger.info(
+                    f'Recovered the best checkpoint {name} '
+                    f'({score_key}: {saved[score_key]}), saved after '
+                    'the checkpoint training resumes from.')
 
     def after_train_epoch(self, runner) -> None:
         """Save the checkpoint and synchronize buffers after each epoch.
@@ -411,8 +475,13 @@ class CheckpointHook(Hook):
             logger='current')
 
     def _save_checkpoint_with_step(self, runner, step, meta):
-        # remove other checkpoints before save checkpoint to make the
-        # self.keep_ckpt_ids are saved as expected
+        # update self.keep_ckpt_ids before saving the checkpoint, so that the
+        # saved checkpoint has the new list; the outdated checkpoint is only
+        # removed after the new one is saved, so that an interruption while
+        # saving (Ctrl+C, a full disk, a crash) never leaves `last_checkpoint`
+        # pointing to a removed checkpoint
+        outdated_step = None
+        kept_ids = list(getattr(self, 'keep_ckpt_ids', []))
         if self.max_keep_ckpts > 0:
             # _save_checkpoint and _save_best_checkpoint may call this
             # _save_checkpoint_with_step in one epoch
@@ -420,16 +489,7 @@ class CheckpointHook(Hook):
                 pass
             else:
                 if len(self.keep_ckpt_ids) == self.max_keep_ckpts:
-                    _step = self.keep_ckpt_ids.popleft()
-                    if is_main_process():
-                        ckpt_path = self.file_backend.join_path(
-                            self.out_dir, self.filename_tmpl.format(_step))
-
-                        if self.file_backend.isfile(ckpt_path):
-                            self.file_backend.remove(ckpt_path)
-                        elif self.file_backend.isdir(ckpt_path):
-                            # checkpoints saved by deepspeed are directories
-                            self.file_backend.rmtree(ckpt_path)
+                    outdated_step = self.keep_ckpt_ids.popleft()
 
                 self.keep_ckpt_ids.append(step)
                 runner.message_hub.update_info('keep_ckpt_ids',
@@ -440,16 +500,23 @@ class CheckpointHook(Hook):
                                                      ckpt_filename)
         runner.message_hub.update_info('last_ckpt', self.last_ckpt)
 
-        runner.save_checkpoint(
-            self.out_dir,
-            ckpt_filename,
-            self.file_client_args,
-            save_optimizer=self.save_optimizer,
-            save_param_scheduler=self.save_param_scheduler,
-            meta=meta,
-            by_epoch=self.by_epoch,
-            backend_args=self.backend_args,
-            **self.args)
+        try:
+            runner.save_checkpoint(
+                self.out_dir,
+                ckpt_filename,
+                self.file_client_args,
+                save_optimizer=self.save_optimizer,
+                save_param_scheduler=self.save_param_scheduler,
+                meta=meta,
+                by_epoch=self.by_epoch,
+                backend_args=self.backend_args,
+                **self.args)
+        except BaseException:
+            # the outdated checkpoint is kept: keep tracking it
+            if self.max_keep_ckpts > 0:
+                self.keep_ckpt_ids = deque(kept_ids, self.max_keep_ckpts)
+                runner.message_hub.update_info('keep_ckpt_ids', kept_ids)
+            raise
 
         # Model parallel-like training should involve pulling sharded states
         # from all ranks, but skip the following procedure.
@@ -457,8 +524,18 @@ class CheckpointHook(Hook):
             return
 
         save_file = osp.join(runner.work_dir, 'last_checkpoint')
-        with open(save_file, 'w') as f:
+        with open(save_file + '.tmp', 'w') as f:
             f.write(self.last_ckpt)  # type: ignore
+        os.replace(save_file + '.tmp', save_file)
+
+        if outdated_step is not None:
+            ckpt_path = self.file_backend.join_path(
+                self.out_dir, self.filename_tmpl.format(outdated_step))
+            if self.file_backend.isfile(ckpt_path):
+                self.file_backend.remove(ckpt_path)
+            elif self.file_backend.isdir(ckpt_path):
+                # checkpoints saved by deepspeed are directories
+                self.file_backend.rmtree(ckpt_path)
 
     def _save_checkpoint(self, runner) -> None:
         """Save the current checkpoint and delete outdated checkpoint.
