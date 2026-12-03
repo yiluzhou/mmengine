@@ -400,6 +400,37 @@ class TestCheckpointHook(RunnerTestCase):
         self.assertNotIn('last_ckpt', runner.message_hub.runtime_info)
         runner.message_hub.runtime_info.clear()
 
+    def test_failed_save_keeps_last_checkpoint(self):
+        # With max_keep_ckpts=1, a save that fails (Ctrl+C, a full disk)
+        # must not have removed the previous checkpoint that
+        # `last_checkpoint` still points to, so training can be resumed.
+        cfg = copy.deepcopy(self.epoch_based_cfg)
+        runner = self.build_runner(cfg)
+        runner.optim_wrapper = runner.build_optim_wrapper(runner.optim_wrapper)
+        checkpoint_hook = CheckpointHook(
+            interval=1, by_epoch=True, max_keep_ckpts=1)
+        checkpoint_hook.before_train(runner)
+        runner.train_loop._epoch = 0
+        checkpoint_hook.after_train_epoch(runner)
+        epoch_1 = osp.join(cfg.work_dir, 'epoch_1.pth')
+        self.assertTrue(osp.isfile(epoch_1))
+
+        runner.train_loop._epoch = 1
+        with patch('os.fsync', side_effect=OSError(28, 'No space left')):
+            with self.assertRaises(OSError):
+                checkpoint_hook.after_train_epoch(runner)
+        self.assertTrue(osp.isfile(epoch_1))
+        self.assertFalse(osp.exists(osp.join(cfg.work_dir, 'epoch_2.pth')))
+        self.assertFalse(osp.exists(osp.join(cfg.work_dir, 'epoch_2.pth.tmp')))
+        with open(osp.join(cfg.work_dir, 'last_checkpoint')) as f:
+            self.assertEqual(f.read(), epoch_1)
+
+        # the next successful save removes the outdated checkpoint
+        runner.train_loop._epoch = 2
+        checkpoint_hook.after_train_epoch(runner)
+        self.assertTrue(osp.isfile(osp.join(cfg.work_dir, 'epoch_3.pth')))
+        self.assertFalse(osp.exists(epoch_1))
+
     def test_after_train_iter(self):
         # by epoch is True
         cfg = copy.deepcopy(self.epoch_based_cfg)

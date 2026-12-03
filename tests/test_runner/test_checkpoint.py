@@ -226,6 +226,22 @@ def test_load_checkpoint():
     os.remove(checkpoint_path)
 
 
+def test_save_checkpoint_atomic(tmp_path):
+    # A failed write (Ctrl+C, a full disk) keeps the previous checkpoint
+    # intact and leaves no temporary file behind
+    model = Model()
+    filename = str(tmp_path / 'epoch_1.pth')
+    save_checkpoint(model.state_dict(), filename)
+    with open(filename, 'rb') as f:
+        good = f.read()
+    with patch('os.fsync', side_effect=OSError(28, 'No space left')):
+        with pytest.raises(OSError):
+            save_checkpoint({'x': torch.zeros(10)}, filename)
+    with open(filename, 'rb') as f:
+        assert f.read() == good
+    assert os.listdir(tmp_path) == ['epoch_1.pth']
+
+
 def test_load_checkpoint_metadata():
 
     class ModelV1(nn.Module):
