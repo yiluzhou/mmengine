@@ -1485,7 +1485,7 @@ class Config:
                 else:
                     text, _ = FormatCode(
                         text, style_config=yapf_style, verify=True)
-            except:  # noqa: E722
+            except Exception:
                 raise SyntaxError('Failed to format the config file, please '
                                   f'check the syntax of: \n{text}')
         return text
