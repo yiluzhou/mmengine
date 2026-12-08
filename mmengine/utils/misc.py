@@ -474,7 +474,7 @@ def deprecated_function(since: str, removed_in: str,
             """)
         # Split docstring at first occurrence of newline
         pattern = '\n\n'
-        summary_and_body = re.split(pattern, docstring, 1)
+        summary_and_body = re.split(pattern, docstring, maxsplit=1)
 
         if len(summary_and_body) > 1:
             summary, body = summary_and_body
